@@ -1,0 +1,10 @@
+{
+  "name": "Verification",
+  "packageName": "com.ghbuilder.verification",
+  "startUrl": "https://deep-focus-profile-verification.web.app",
+  "themeColor": "#2563eb",
+  "externalLinks": "external_browser",
+  "outputFormat": "both",
+  "buildVariant": "release",
+  "generator": "ghbuilder"
+}

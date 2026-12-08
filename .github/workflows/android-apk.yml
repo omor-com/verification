@@ -1,0 +1,141 @@
+name: Build Android App (GHbuilder)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      output_format:
+        description: 'Output format (apk, aab, both)'
+        required: false
+        default: 'both'
+      build_variant:
+        description: 'Build variant (release, debug)'
+        required: false
+        default: 'release'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK & components
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -n "$SDKMGR" ]; then
+            { yes || true; } | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            { yes || true; } | "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;35.0.0" "platforms;android-36"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Prepare web assets & release signing
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
+          KS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          IN_VARIANT: ${{ github.event.inputs.build_variant }}
+          DEF_VARIANT: 'release'
+          PKG_NAME: 'com.ghbuilder.verification'
+        run: |
+          set -euo pipefail
+          if [ -d "web" ] && [ -d "app/src/main" ] && [ -n "$(ls -A web 2>/dev/null)" ]; then
+            rm -rf app/src/main/assets/www
+            mkdir -p app/src/main/assets/www
+            tar --exclude='.git' --exclude='node_modules' --exclude='.github' -C web -cf - . | tar -C app/src/main/assets/www -xf -
+          fi
+
+          VARIANT="${IN_VARIANT:-$DEF_VARIANT}"
+          if [ "$VARIANT" != "debug" ]; then
+            KEY_FILE="$RUNNER_TEMP/ghbuilder-release.jks"
+            rm -f "$KEY_FILE"
+            if [ -n "${KS_B64:-}" ]; then
+              printf '%s' "$KS_B64" | base64 -d > "$KEY_FILE"
+              {
+                echo "KS_PATH=$KEY_FILE"
+                echo "KS_PASS=${KS_PASSWORD:-}"
+                echo "KS_ALIAS=${KS_ALIAS_SECRET:-upload}"
+                echo "KS_KEY_PASS=${KS_KEY_PASSWORD:-${KS_PASSWORD:-}}"
+              } >> "$GITHUB_ENV"
+            else
+              GEN_PASS="ghbuilder_release_$(date +%s)"
+              echo "::add-mask::$GEN_PASS"
+              keytool -genkeypair -noprompt \
+                -keystore "$KEY_FILE" \
+                -storepass "$GEN_PASS" \
+                -alias "upload" \
+                -keypass "$GEN_PASS" \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=${PKG_NAME:-GHbuilder}, OU=Mobile, O=GHbuilder, L=Cloud, ST=NA, C=US"
+              {
+                echo "KS_PATH=$KEY_FILE"
+                echo "KS_PASS=$GEN_PASS"
+                echo "KS_ALIAS=upload"
+                echo "KS_KEY_PASS=$GEN_PASS"
+              } >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Compile Android Build
+        env:
+          IN_FMT: ${{ github.event.inputs.output_format }}
+          DEF_FMT: 'both'
+          IN_VARIANT: ${{ github.event.inputs.build_variant }}
+          DEF_VARIANT: 'release'
+        run: |
+          set -euo pipefail
+          OUT_FMT="${IN_FMT:-$DEF_FMT}"
+          VARIANT="${IN_VARIANT:-$DEF_VARIANT}"
+
+          if [ "$VARIANT" = "debug" ]; then
+            gradle assembleDebug --no-daemon
+          else
+            if [ "$OUT_FMT" = "apk" ] || [ "$OUT_FMT" = "both" ]; then
+              gradle assembleRelease --no-daemon
+            fi
+            if [ "$OUT_FMT" = "aab" ] || [ "$OUT_FMT" = "both" ]; then
+              gradle bundleRelease -PghbNoAbiSplit=true --no-daemon
+            fi
+          fi
+
+          rm -rf ghbuilder-dist
+          mkdir -p ghbuilder-dist
+          find app/build/outputs/apk -type f -name "*.apk" -exec cp {} ghbuilder-dist/ \; 2>/dev/null || true
+          find app/build/outputs/bundle -type f -name "*.aab" -exec cp {} ghbuilder-dist/ \; 2>/dev/null || true
+          ls -la ghbuilder-dist
+
+      - name: Upload Android APK / AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: com.ghbuilder.verification-both
+          path: ghbuilder-dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TITLE: 'Verification'
+        run: |
+          if [ -n "$(ls -A ghbuilder-dist 2>/dev/null)" ]; then
+            TAG="build-${{ github.run_number }}"
+            gh release create "$TAG" ghbuilder-dist/* \
+              --title "$APP_TITLE ($TAG)" \
+              --notes "Built automatically with GHbuilder." || echo "Release skipped; download from workflow Artifacts."
+          fi
